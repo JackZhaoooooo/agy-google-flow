@@ -46,6 +46,74 @@ export class FlowBrowserError extends Error {
   }
 }
 
+export function parseWindowsProxySettings({ proxyEnable, proxyServer } = {}) {
+  const enabledStr = String(proxyEnable ?? "").trim().toLowerCase();
+  const isEnabled =
+    proxyEnable === 1 ||
+    proxyEnable === true ||
+    enabledStr === "1" ||
+    enabledStr === "0x1";
+  if (!isEnabled) return "";
+
+  const raw = String(proxyServer || "").trim();
+  if (!raw) return "";
+
+  const withScheme = (val, defaultScheme = "http") => {
+    const clean = String(val || "").trim();
+    if (!clean) return "";
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(clean)) return clean;
+    return `${defaultScheme}://${clean}`;
+  };
+
+  if (!raw.includes("=")) {
+    return withScheme(raw, "http");
+  }
+
+  const map = new Map();
+  for (const part of raw.split(";")) {
+    const eqIdx = part.indexOf("=");
+    if (eqIdx <= 0) continue;
+    const proto = part.slice(0, eqIdx).trim().toLowerCase();
+    const addr = part.slice(eqIdx + 1).trim();
+    if (proto && addr) {
+      map.set(proto, addr);
+    }
+  }
+  if (map.has("https")) return withScheme(map.get("https"), "http");
+  if (map.has("http")) return withScheme(map.get("http"), "http");
+  if (map.has("socks")) return withScheme(map.get("socks"), "socks5");
+  const first = map.values().next().value;
+  return first ? withScheme(first, "http") : "";
+}
+
+let _winProxyCache = { value: "", ts: 0 };
+
+export function readWindowsSystemProxy({ platform = process.platform, force = false } = {}) {
+  if (platform !== "win32") return "";
+  const now = Date.now();
+  if (!force && now - _winProxyCache.ts < 5000) {
+    return _winProxyCache.value;
+  }
+  let resolved = "";
+  try {
+    const out = execFileSync(
+      "reg.exe",
+      ["query", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"],
+      { encoding: "utf8", timeout: 1500, windowsHide: true }
+    );
+    const enableMatch = out.match(/ProxyEnable\s+REG_DWORD\s+(0x[0-9a-f]+|\d+)/i);
+    const serverMatch = out.match(/ProxyServer\s+REG_SZ\s+([^\r\n]+)/i);
+    resolved = parseWindowsProxySettings({
+      proxyEnable: enableMatch ? enableMatch[1] : 0,
+      proxyServer: serverMatch ? serverMatch[1].trim() : "",
+    });
+  } catch {
+    resolved = "";
+  }
+  _winProxyCache = { value: resolved, ts: now };
+  return resolved;
+}
+
 export function resolveProxyServer(settingsProxy = "", env = process.env) {
   const candidates = [
     settingsProxy,
@@ -2377,7 +2445,9 @@ export class FlowBrowserManager {
 
   async _createMediaRequestContext(page) {
     const effectiveProxy =
-      this._activeProxy || resolveProxyServer(this.store.getState().settings.proxyServer || "");
+      this._activeProxy ||
+      resolveProxyServer(this.store.getState().settings.proxyServer || "") ||
+      readWindowsSystemProxy();
     const userAgent = await page
       .evaluate(() => navigator.userAgent)
       .catch(() => FALLBACK_USER_AGENT);
@@ -2415,13 +2485,139 @@ export class FlowBrowserManager {
     );
   }
 
+  async _downloadViaBrowserPage(page, url, { timeoutMs = 90000 } = {}) {
+    if (!page) {
+      throw new FlowBrowserError("DOWNLOAD_FAILED", "媒体下载回退失败: 浏览器页面不可用");
+    }
+
+    const fetchResult = await page
+      .evaluate(async (targetUrl) => {
+        try {
+          const res = await fetch(targetUrl, { credentials: "include" });
+          const contentType = res.headers.get("content-type") || "";
+          if (!res.ok) {
+            return { ok: false, status: res.status, contentType, error: `HTTP ${res.status}` };
+          }
+          const lenHeader = Number(res.headers.get("content-length") || 0);
+          if (lenHeader > 40 * 1024 * 1024) {
+            return { ok: false, tooLarge: true };
+          }
+          const buf = await res.arrayBuffer();
+          if (buf.byteLength > 40 * 1024 * 1024) {
+            return { ok: false, tooLarge: true };
+          }
+          const bytes = new Uint8Array(buf);
+          let binary = "";
+          const chunkSize = 0x8000;
+          for (let i = 0; i < bytes.length; i += chunkSize) {
+            binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+          }
+          return {
+            ok: true,
+            status: res.status,
+            contentType,
+            base64: btoa(binary),
+          };
+        } catch (err) {
+          return { ok: false, error: String(err?.message || err) };
+        }
+      }, url)
+      .catch((err) => ({ ok: false, error: String(err?.message || err) }));
+
+    if (fetchResult?.ok && typeof fetchResult.base64 === "string") {
+      const body = Buffer.from(fetchResult.base64, "base64");
+      return {
+        ok: true,
+        status: fetchResult.status || 200,
+        headers: fetchResult.contentType ? { "content-type": fetchResult.contentType } : {},
+        body,
+      };
+    }
+
+    const ctx = typeof page.context === "function" ? page.context() : null;
+    if (!ctx || typeof ctx.newPage !== "function") {
+      throw new FlowBrowserError(
+        "DOWNLOAD_FAILED",
+        `媒体下载回退失败: ${sanitizeErrorMessage(fetchResult?.error || "无法创建浏览器下载页")}`
+      );
+    }
+
+    const dlPage = await ctx.newPage();
+    try {
+      const dlPromise = dlPage.waitForEvent("download", { timeout: timeoutMs }).catch(() => null);
+      const navResp = await dlPage
+        .goto(url, { waitUntil: "commit", timeout: timeoutMs })
+        .catch((err) => ({ __gotoErr: err }));
+
+      if (navResp?.__gotoErr) {
+        const errMsg = String(navResp.__gotoErr?.message || navResp.__gotoErr || "");
+        const isDownloadStart = /Download is starting/i.test(errMsg);
+        const download = isDownloadStart
+          ? await dlPromise
+          : await Promise.race([dlPromise, new Promise((r) => setTimeout(() => r(null), 500))]);
+        if (download) {
+          const dlPath = await download.path();
+          const body = dlPath ? fs.readFileSync(dlPath) : Buffer.alloc(0);
+          const suggested = String(download.suggestedFilename?.() || "").toLowerCase();
+          let guessedType = "";
+          if (suggested.endsWith(".mp4")) guessedType = "video/mp4";
+          else if (suggested.endsWith(".webm")) guessedType = "video/webm";
+          else if (suggested.endsWith(".mov")) guessedType = "video/quicktime";
+          else if (suggested.endsWith(".png")) guessedType = "image/png";
+          else if (suggested.endsWith(".jpg") || suggested.endsWith(".jpeg")) guessedType = "image/jpeg";
+          else if (suggested.endsWith(".webp")) guessedType = "image/webp";
+          if (dlPath) {
+            try {
+              fs.unlinkSync(dlPath);
+            } catch {
+              // non-fatal cleanup
+            }
+          }
+          return {
+            ok: body.length > 0,
+            status: 200,
+            headers: guessedType ? { "content-type": guessedType } : {},
+            body,
+          };
+        }
+        throw new FlowBrowserError(
+          "DOWNLOAD_FAILED",
+          `浏览器页面下载回退失败: ${sanitizeErrorMessage(errMsg)}`
+        );
+      }
+
+      if (!navResp) {
+        throw new FlowBrowserError("DOWNLOAD_FAILED", "浏览器页面下载回退未返回响应。");
+      }
+
+      const status = navResp.status();
+      const headers = navResp.headers();
+      const body = await navResp.body();
+      return { ok: navResp.ok(), status, headers, body };
+    } finally {
+      await dlPage.close().catch(() => {});
+    }
+  }
+
   async downloadMedia(page, url, { timeoutMs = 90000, retries = 2 } = {}) {
     const reqCtx = await this._createMediaRequestContext(page);
+    let primaryErr = null;
     try {
       return await this._downloadWithContext(reqCtx, url, { timeoutMs, retries });
+    } catch (err) {
+      primaryErr = err;
     } finally {
       await reqCtx.dispose().catch(() => {});
     }
+
+    if (page) {
+      try {
+        return await this._downloadViaBrowserPage(page, url, { timeoutMs });
+      } catch (fallbackErr) {
+        throw primaryErr || fallbackErr;
+      }
+    }
+    throw primaryErr;
   }
 
   async syncProjectMedia({ projectId = "", limit = 30 } = {}) {
@@ -3719,10 +3915,24 @@ export function buildChromeLaunchArgs({
   ];
 }
 
+const UUID_INLINE_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+
 export function normalizeMediaUrlForSyncKey(rawUrl) {
   try {
     const u = new URL(String(rawUrl || ""));
-    return `${u.origin}${u.pathname}`;
+    const base = `${u.origin}${u.pathname}`;
+    const identityKeys = ["name", "mediaId", "assetId", "id"];
+    const kept = [];
+    for (const key of identityKeys) {
+      const val = u.searchParams.get(key);
+      if (val) {
+        kept.push(`${encodeURIComponent(key)}=${encodeURIComponent(val)}`);
+      }
+    }
+    if (kept.length > 0 && (/\/media\.getMediaUrlRedirect$/i.test(u.pathname) || !UUID_INLINE_RE.test(u.pathname))) {
+      return `${base}?${kept.join("&")}`;
+    }
+    return base;
   } catch {
     return String(rawUrl || "").split("?")[0];
   }

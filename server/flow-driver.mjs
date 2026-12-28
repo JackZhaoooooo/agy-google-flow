@@ -653,12 +653,42 @@ async function readCreditQuoteFromOverlay(page) {
   return { quote, warningVisible };
 }
 
+export function classifyUploadNetworkResponse({ url = "", postData = "", method = "POST" } = {}) {
+  if (String(method || "").toUpperCase() !== "POST") {
+    return { relevant: false, isExplicitUpload: false, isAuxiliaryBatchExecute: false };
+  }
+  const u = String(url || "");
+  const body = String(postData || "");
+  const isMaseQ = u.includes("maseQ") || body.includes("maseQ");
+  const isExplicitUpload =
+    isMaseQ ||
+    /uploadUserImage/i.test(u) ||
+    /\/upload(?:[/?#]|$)/i.test(u) ||
+    /upload/i.test(u);
+  if (isExplicitUpload) {
+    return { relevant: true, isExplicitUpload: true, isAuxiliaryBatchExecute: false };
+  }
+  if (!u.includes("batchexecute")) {
+    return { relevant: false, isExplicitUpload: false, isAuxiliaryBatchExecute: false };
+  }
+  const rpcMatches = u.match(/rpcids=([^&]+)/i);
+  if (rpcMatches && rpcMatches[1]) {
+    const ids = decodeURIComponent(rpcMatches[1]).split(",").filter(Boolean);
+    if (ids.length > 0 && ids.every((id) => AUXILIARY_RPCS.has(id))) {
+      return { relevant: false, isExplicitUpload: false, isAuxiliaryBatchExecute: true };
+    }
+  }
+  return { relevant: true, isExplicitUpload: false, isAuxiliaryBatchExecute: false };
+}
+
 export function pickUploadedAssetCandidate(
   assets = [],
   {
     beforeAssetKeys = null,
     beforeActiveKeys = null,
     beforeFirstKey = "",
+    beforeDrawerCount = null,
+    beforeAssetKeyList = null,
     hasPreUploadSnapshot = false,
     uploadSucceeded = false,
     allowDedupFallback = false,
@@ -678,7 +708,7 @@ export function pickUploadedAssetCandidate(
     return Boolean(key) && beforeSet.size > 0 && beforeSet.has(key);
   };
 
-  // Priority 1: Exact match against mediaIds or normalized URLs returned by the maseQ upload RPC
+  // Priority 1: Exact match against mediaIds or normalized URLs returned by the upload RPC
   const idSet = normalizeIdSet(uploadedMediaIds);
   const urlSet = uploadedUrlKeys instanceof Set ? uploadedUrlKeys : new Set(uploadedUrlKeys || []);
   if (idSet.size > 0 || urlSet.size > 0) {
@@ -706,6 +736,44 @@ export function pickUploadedAssetCandidate(
     }
   }
 
+  // Priority 2.5: Drawer grew and a duplicate-keyed item has higher multiplicity than pre-upload
+  const prevCountNum =
+    typeof beforeDrawerCount === "number" && Number.isFinite(beforeDrawerCount)
+      ? beforeDrawerCount
+      : null;
+  if (
+    hasPreUploadSnapshot &&
+    Array.isArray(beforeAssetKeyList) &&
+    (prevCountNum === null || assets.length > prevCountNum)
+  ) {
+    const beforeCounts = new Map();
+    for (const k of beforeAssetKeyList) {
+      if (k) beforeCounts.set(k, (beforeCounts.get(k) || 0) + 1);
+    }
+    const afterCounts = new Map();
+    for (const item of assets) {
+      const k = itemKeyOf(item);
+      if (k) afterCounts.set(k, (afterCounts.get(k) || 0) + 1);
+    }
+    const excessKeys = new Set();
+    for (const [k, cnt] of afterCounts.entries()) {
+      if (cnt > (beforeCounts.get(k) || 0)) {
+        excessKeys.add(k);
+      }
+    }
+    if (excessKeys.size > 0) {
+      const excessItems = assets.filter((item) => excessKeys.has(itemKeyOf(item)));
+      const excessPick =
+        excessItems.find((item) => Boolean(item?.isActive) && !beforeActiveSet.has(itemKeyOf(item))) ||
+        (excessKeys.has(itemKeyOf(assets[0])) ? assets[0] : null) ||
+        excessItems.find((item) => !item?.isActive) ||
+        excessItems[excessItems.length - 1];
+      if (excessPick) {
+        return { ...excessPick, matchReason: "excess_drawer_item" };
+      }
+    }
+  }
+
   // Priority 3: Active highlight ONLY when it is NOT a historical pre-upload residual item
   const active = assets.find((item) => Boolean(item?.isActive) && !isHistorical(item));
   if (active) {
@@ -713,8 +781,13 @@ export function pickUploadedAssetCandidate(
   }
 
   // Priority 4: Same-project deduplicated re-upload that Flow newly highlighted after upload
-  // (was NOT active in pre-upload snapshot, so cannot be a stale residual .asset-item-active).
-  if (uploadSucceeded && hasPreUploadSnapshot && beforeSet.size > 0) {
+  // (only when drawer did NOT grow, and item was NOT active in pre-upload snapshot).
+  if (
+    uploadSucceeded &&
+    hasPreUploadSnapshot &&
+    beforeSet.size > 0 &&
+    (prevCountNum === null || assets.length <= prevCountNum)
+  ) {
     const newlyActivated = assets.find((item) => {
       if (!item?.isActive) return false;
       const key = itemKeyOf(item);
@@ -732,21 +805,28 @@ export function pickUploadedAssetCandidate(
     }
   }
 
-  // Priority 6: Post-wait deduplicated re-upload fallback ONLY when upload succeeded and the drawer
-  // count stayed identical to pre-upload (no new card added for an identical image).
-  if (
-    allowDedupFallback &&
-    uploadSucceeded &&
-    hasPreUploadSnapshot &&
-    beforeSet.size > 0 &&
-    assets.length === beforeSet.size
-  ) {
-    if (assets.length === 1) {
-      return { ...assets[0], matchReason: "dedup_single_item" };
+  // Priority 6: Post-wait fallbacks after allowing time for lazy thumbnails to settle
+  if (allowDedupFallback && hasPreUploadSnapshot) {
+    // 6a: Drawer grew (e.g. drawer=4, before=3) with a newly added placeholder card whose src stayed empty
+    if (prevCountNum !== null && assets.length > prevCountNum) {
+      const unloadedItems = assets.filter((item) => !itemKeyOf(item));
+      if (unloadedItems.length > 0) {
+        const pickedUnloaded =
+          unloadedItems.find((item) => Boolean(item?.isActive)) || unloadedItems[unloadedItems.length - 1];
+        return { ...pickedUnloaded, matchReason: "excess_unloaded_item" };
+      }
     }
-    const dedupActive = assets.find((item) => Boolean(item?.isActive));
-    if (dedupActive) {
-      return { ...dedupActive, matchReason: "dedup_active_fallback" };
+
+    // 6b: Deduplicated re-upload when drawer count did not grow (supports drawers with pre-existing blank slots)
+    const expectedCeiling = Math.max(beforeSet.size, prevCountNum || 0);
+    if (uploadSucceeded && beforeSet.size > 0 && assets.length <= expectedCeiling) {
+      if (assets.length === 1) {
+        return { ...assets[0], matchReason: "dedup_single_item" };
+      }
+      const dedupActive = assets.find((item) => Boolean(item?.isActive));
+      if (dedupActive) {
+        return { ...dedupActive, matchReason: "dedup_active_fallback" };
+      }
     }
   }
 
@@ -832,7 +912,7 @@ async function snapshotPromptBoxImages(page) {
     }));
 }
 
-async function snapshotStableDrawerAssets(page, maxWaitMs = 1800) {
+async function snapshotStableDrawerAssets(page, maxWaitMs = 2000) {
   const deadline = Date.now() + maxWaitMs;
   let lastCount = -1;
   let stableRounds = 0;
@@ -840,9 +920,12 @@ async function snapshotStableDrawerAssets(page, maxWaitMs = 1800) {
   while (Date.now() < deadline) {
     latest = await snapshotDrawerAssetItems(page);
     const loadedCount = latest.filter((item) => Boolean(item.src)).length;
-    if (loadedCount > 0 && loadedCount === lastCount) {
+    if (latest.length > 0 && loadedCount === latest.length && loadedCount === lastCount) {
       stableRounds += 1;
       if (stableRounds >= 2) break;
+    } else if (loadedCount > 0 && loadedCount === lastCount) {
+      stableRounds += 1;
+      if (stableRounds >= 4) break;
     } else {
       stableRounds = 0;
       lastCount = loadedCount;
@@ -852,27 +935,81 @@ async function snapshotStableDrawerAssets(page, maxWaitMs = 1800) {
   return latest;
 }
 
-async function snapshotDrawerAssetItems(page) {
+export async function snapshotDrawerAssetItems(page) {
   const raw = await page
     .evaluate(() => {
+      const uuidRe = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+      const extractCssUrl = (bg) => {
+        if (!bg || bg === "none") return "";
+        const m = String(bg).match(/url\(\s*(['"]?)([^'")]+)\1\s*\)/i);
+        const val = m?.[2]?.trim() || "";
+        if (!val || val.startsWith("data:image/svg")) return "";
+        return val;
+      };
       const btns = Array.from(document.querySelectorAll(".cdk-overlay-pane button.asset-item"));
       return btns.map((btn, index) => {
         const img = btn.querySelector("img");
-        const src = (img?.currentSrc || img?.src || img?.getAttribute("src") || "").trim();
+        let src = (
+          img?.currentSrc ||
+          img?.src ||
+          img?.getAttribute("src") ||
+          img?.getAttribute("data-src") ||
+          img?.getAttribute("data-lazy-src") ||
+          ""
+        ).trim();
+        if (!src) {
+          const vid = btn.querySelector("video");
+          src = (vid?.poster || vid?.getAttribute("poster") || "").trim();
+        }
+        if (!src) {
+          const bgTargets = [btn, ...Array.from(btn.querySelectorAll("[style*='background'], div, span"))];
+          for (const el of bgTargets.slice(0, 12)) {
+            const inlineBg = el.style?.backgroundImage || "";
+            const fromInline = extractCssUrl(inlineBg);
+            if (fromInline) {
+              src = fromInline;
+              break;
+            }
+            const compBg = typeof getComputedStyle === "function" ? getComputedStyle(el).backgroundImage : "";
+            const fromComp = extractCssUrl(compBg);
+            if (fromComp) {
+              src = fromComp;
+              break;
+            }
+          }
+        }
+        const attrTexts = [
+          btn.getAttribute("data-media-id"),
+          btn.getAttribute("data-id"),
+          btn.getAttribute("data-asset-id"),
+          btn.getAttribute("aria-label"),
+          btn.outerHTML?.slice(0, 2000),
+        ]
+          .filter(Boolean)
+          .join(" ");
+        const domMediaIds = [...new Set((attrTexts.match(uuidRe) || []).map((x) => x.toLowerCase()))];
         const isActive =
           btn.classList.contains("asset-item-active") ||
           btn.getAttribute("aria-selected") === "true" ||
           btn.getAttribute("aria-pressed") === "true";
-        return { index, isActive, src };
+        return { index, isActive, src, domMediaIds };
       });
     })
     .catch(() => []);
 
-  return raw.map((item) => ({
-    ...item,
-    normalizedKey: item.src ? normalizeMediaUrlForSyncKey(item.src) : "",
-    mediaIds: item.src ? extractNormalizedUuids(item.src) : [],
-  }));
+  return raw.map((item) => {
+    const srcIds = item.src ? extractNormalizedUuids(item.src) : [];
+    const domIds = Array.isArray(item.domMediaIds)
+      ? item.domMediaIds.map((x) => String(x || "").trim().toLowerCase()).filter(Boolean)
+      : [];
+    return {
+      index: item.index,
+      isActive: Boolean(item.isActive),
+      src: item.src || "",
+      normalizedKey: item.src ? normalizeMediaUrlForSyncKey(item.src) : "",
+      mediaIds: [...new Set([...srcIds, ...domIds])],
+    };
+  });
 }
 
 export const PROMPT_CHIP_SELECTOR = [
@@ -1052,41 +1189,53 @@ async function uploadSingleFileViaTrigger(page, triggerLocator, filePath, signal
     beforePromptImgs.map((img) => img.normalizedKey || img.src).filter(Boolean)
   );
   const beforeAssetKeys = new Set();
+  const beforeAssetKeyList = [];
   const beforeAssetMediaIds = new Set();
   const beforeActiveKeys = new Set();
   let beforeFirstKey = "";
+  let beforeDrawerCount = null;
   let hasPreUploadSnapshot = false;
   let lastDrawerCount = 0;
   let picked = null;
   let bindResult = null;
+  const currentProjectId = extractUuidFromText(page.url?.() || "");
   const uploadedMediaIds = new Set();
   const uploadedUrlKeys = new Set();
+  const strictUploadMediaIds = new Set();
+  const strictUploadUrlKeys = new Set();
 
   const onAnyUploadResponse = async (res) => {
     try {
-      if (res.request().method() !== "POST") return;
       const url = res.url();
-      if (!url.includes("batchexecute") && !url.includes("upload")) return;
       const postData = res.request().postData() || "";
-      const isMaseQ = url.includes("maseQ") || postData.includes("maseQ");
+      const cls = classifyUploadNetworkResponse({
+        method: res.request().method(),
+        url,
+        postData,
+      });
+      if (!cls.relevant) return;
       const text = await res.text().catch(() => "");
       if (!text) return;
       const extracted = extractGenerationMedia(text);
       for (const id of extracted.mediaIds || []) {
         const lower = String(id || "").trim().toLowerCase();
-        if (lower && (isMaseQ || !beforeAssetMediaIds.has(lower))) {
+        if (!lower || (currentProjectId && lower === currentProjectId.toLowerCase())) continue;
+        if (cls.isExplicitUpload || !beforeAssetMediaIds.has(lower)) {
           uploadedMediaIds.add(lower);
+          if (cls.isExplicitUpload) strictUploadMediaIds.add(lower);
         }
       }
       for (const u of extracted.urls || extracted.mediaUrls || []) {
         const norm = normalizeMediaUrlForSyncKey(u);
-        if (norm && (isMaseQ || !beforeAssetKeys.has(norm))) {
+        if (norm && (cls.isExplicitUpload || !beforeAssetKeys.has(norm))) {
           uploadedUrlKeys.add(norm);
+          if (cls.isExplicitUpload) strictUploadUrlKeys.add(norm);
         }
       }
-      for (const uid of extractNormalizedUuids(text)) {
-        if (uid && (isMaseQ || !beforeAssetMediaIds.has(uid))) {
+      for (const uid of extractNormalizedUuids(text, currentProjectId)) {
+        if (uid && (cls.isExplicitUpload || !beforeAssetMediaIds.has(uid))) {
           uploadedMediaIds.add(uid);
+          if (cls.isExplicitUpload) strictUploadMediaIds.add(uid);
         }
       }
     } catch {
@@ -1101,7 +1250,7 @@ async function uploadSingleFileViaTrigger(page, triggerLocator, filePath, signal
         if (res.request().method() !== "POST") return false;
         const url = res.url();
         const postData = res.request().postData() || "";
-        if (url.includes("uploadUserImage") || /\/upload(?:[/?#]|$)/i.test(url)) {
+        if (/upload(?:UserImage|Media|Image|Asset)?/i.test(url) || /\/upload(?:[/?#]|$)/i.test(url)) {
           return true;
         }
         return (
@@ -1129,13 +1278,15 @@ async function uploadSingleFileViaTrigger(page, triggerLocator, filePath, signal
       }
 
       // Wait for drawer thumbnails to finish rendering before snapshotting historical assets
-      const preDrawerItems = await snapshotStableDrawerAssets(page, 1800);
+      const preDrawerItems = await snapshotStableDrawerAssets(page, 2000);
       hasPreUploadSnapshot = true;
+      beforeDrawerCount = preDrawerItems.length;
       beforeFirstKey = String(preDrawerItems[0]?.normalizedKey || preDrawerItems[0]?.src || "").trim();
       for (const item of preDrawerItems) {
         const key = item.normalizedKey || item.src;
         if (key) {
           beforeAssetKeys.add(key);
+          beforeAssetKeyList.push(key);
           if (item.isActive) beforeActiveKeys.add(key);
         }
         for (const mid of item.mediaIds || []) {
@@ -1202,7 +1353,7 @@ async function uploadSingleFileViaTrigger(page, triggerLocator, filePath, signal
       if ((await chipLocator.count().catch(() => 0)) > beforeChipCount) {
         break;
       }
-      if (uploadedMediaIds.size > 0 || uploadedUrlKeys.size > 0) {
+      if (strictUploadMediaIds.size > 0 || strictUploadUrlKeys.size > 0) {
         break;
       }
       if (hasPreUploadSnapshot) {
@@ -1229,58 +1380,104 @@ async function uploadSingleFileViaTrigger(page, triggerLocator, filePath, signal
         const extracted = extractGenerationMedia(uploadText);
         for (const id of extracted.mediaIds || []) {
           const lower = String(id || "").trim().toLowerCase();
-          if (lower) uploadedMediaIds.add(lower);
+          if (lower && (!currentProjectId || lower !== currentProjectId.toLowerCase())) {
+            uploadedMediaIds.add(lower);
+            strictUploadMediaIds.add(lower);
+          }
         }
         for (const u of extracted.urls || extracted.mediaUrls || []) {
           const norm = normalizeMediaUrlForSyncKey(u);
-          if (norm) uploadedUrlKeys.add(norm);
+          if (norm) {
+            uploadedUrlKeys.add(norm);
+            strictUploadUrlKeys.add(norm);
+          }
         }
-        for (const uid of extractNormalizedUuids(uploadText)) {
+        for (const uid of extractNormalizedUuids(uploadText, currentProjectId)) {
           uploadedMediaIds.add(uid);
+          strictUploadMediaIds.add(uid);
         }
       }
     }
 
     const uploadSucceeded =
       Boolean(uploadRes && uploadRes.ok()) ||
-      uploadedMediaIds.size > 0 ||
+      strictUploadMediaIds.size > 0 ||
+      strictUploadUrlKeys.size > 0 ||
       uploadedUrlKeys.size > 0;
 
     await page.waitForTimeout(700);
     if ((await chipLocator.count().catch(() => 0)) <= beforeChipCount) {
       // Poll for the newly uploaded item in the drawer and match strictly via pickUploadedAssetCandidate
-      // (Priority 1: upload RPC mediaId/URL -> Priority 2: pre-upload diff -> Priority 3: non-historical active
-      //  -> Priority 4/5: newly-activated/promoted dedup -> Priority 6: post-wait unchanged dedup fallback).
+      // (Priority 1: upload RPC mediaId/URL -> Priority 2: pre-upload diff -> Priority 2.5: excess item
+      //  -> Priority 3: non-historical active -> Priority 4/5: newly-activated/promoted dedup -> Priority 6: post-wait fallback).
       // Never blindly click stale `.asset-item-active` or pre-selected `Add to prompt` BEFORE selecting `picked`!
       const pollStart = Date.now();
-      const deadline = pollStart + 6000;
+      let deadline = pollStart + 6500;
+      let extendedForNewItem = false;
+      let scrolledBlankItems = false;
       while (Date.now() < deadline && !signal?.aborted) {
         const drawerItems = await snapshotDrawerAssetItems(page);
         lastDrawerCount = drawerItems.length;
+        const effectiveUploadSucceeded =
+          uploadSucceeded ||
+          (beforeDrawerCount !== null && drawerItems.length > beforeDrawerCount);
         picked = pickUploadedAssetCandidate(drawerItems, {
           beforeAssetKeys,
           beforeActiveKeys,
           beforeFirstKey,
+          beforeDrawerCount,
+          beforeAssetKeyList,
           hasPreUploadSnapshot,
-          uploadSucceeded,
+          uploadSucceeded: effectiveUploadSucceeded,
           allowDedupFallback: false,
           uploadedMediaIds,
           uploadedUrlKeys,
         });
         if (picked) break;
+
         if (
-          uploadSucceeded &&
+          !scrolledBlankItems &&
+          drawerItems.some((item) => !item.src)
+        ) {
+          scrolledBlankItems = true;
+          const blankBtns = page.locator(".cdk-overlay-pane button.asset-item");
+          for (const item of drawerItems) {
+            if (!item.src) {
+              await blankBtns.nth(item.index).scrollIntoViewIfNeeded().catch(() => {});
+            }
+          }
+          await page.waitForTimeout(250);
+          continue;
+        }
+
+        const hasPendingUnloadedGrowth =
+          beforeDrawerCount !== null &&
+          drawerItems.length > beforeDrawerCount &&
+          drawerItems.some((item) => !item.src && !item.normalizedKey);
+
+        if (
+          !extendedForNewItem &&
+          beforeDrawerCount !== null &&
+          drawerItems.length > beforeDrawerCount
+        ) {
+          extendedForNewItem = true;
+          deadline = Math.max(deadline, pollStart + 9500);
+        }
+
+        const dedupWaitMs = hasPendingUnloadedGrowth ? 6500 : 3000;
+        if (
+          effectiveUploadSucceeded &&
           hasPreUploadSnapshot &&
-          beforeAssetKeys.size > 0 &&
-          drawerItems.length === beforeAssetKeys.size &&
-          Date.now() - pollStart >= 2500
+          Date.now() - pollStart >= dedupWaitMs
         ) {
           picked = pickUploadedAssetCandidate(drawerItems, {
             beforeAssetKeys,
             beforeActiveKeys,
             beforeFirstKey,
+            beforeDrawerCount,
+            beforeAssetKeyList,
             hasPreUploadSnapshot,
-            uploadSucceeded,
+            uploadSucceeded: effectiveUploadSucceeded,
             allowDedupFallback: true,
             uploadedMediaIds,
             uploadedUrlKeys,
